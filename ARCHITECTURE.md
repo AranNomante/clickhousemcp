@@ -86,7 +86,11 @@ examples/
 ├── example_0_11.py          # 0.11 feature showcase: reset(), run_batch(), cache, structlog
 ├── example_rag.py           # vector search and RAG with VectorStore
 └── example_integration.py  # exercises every feature end-to-end with minimal API calls
+evals/
+└── run_evals.py             # asks a real model questions about the demo data and grades the answers
 ```
+
+`tests/test_evals.py` checks the evals' expected values against `docker/init.sql` offline, so change both together.
 
 Connection settings for local Docker: `host=localhost`, `port=8123`, `user=default`, `password=""`, `secure=false`.
 

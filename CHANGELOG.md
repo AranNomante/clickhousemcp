@@ -9,6 +9,7 @@
 - **RAG:** `ClickHouseAgent(vector_store=...)` gives the agent a `search_documents` tool. Retrieved chunks are returned in `RunResult.sources` and `ClickHouseAgent.last_sources`.
 - `config.set_embedding_model()`, `chunk_text()`, `VectorStoreError` and `examples/example_rag.py`.
 - `clickhouse-connect` is now a direct dependency (it was already installed by `mcp-clickhouse`). So is `anyio`.
+- **Evals:** `evals/run_evals.py` asks a real model eight kinds of questions about the demo data and grades the answers. It runs from a clone of the repository and needs an API key.
 
 ### Changed
 
