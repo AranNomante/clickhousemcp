@@ -297,7 +297,7 @@ All dependencies are managed via `pyproject.toml`.
 
 ## Evals
 
-The tests use scripted models, so they can't tell how well a real model answers. The evals do: they ask a real model questions about the demo data (counts, sums, dates, a join, a follow-up question, and one the data can't answer) and compare the answers with known values. They need the local ClickHouse from above, an API key, and use paid tokens:
+The tests use scripted models, so they can't tell how well a real model answers. The evals do: they ask a real model questions about the demo data (counts, sums, dates, a join, a follow-up question, and one the data can't answer) and compare the value in the reply's last line (`ANSWER: ...`) with the known one. They need the local ClickHouse from above, an API key, and use paid tokens:
 
 ```bash
 docker compose up -d
@@ -305,7 +305,7 @@ GOOGLE_API_KEY=... python evals/run_evals.py
 OPENAI_API_KEY=... python evals/run_evals.py --model openai-chat:gpt-4o-mini
 ```
 
-The script prints pass or fail, time and tokens per question, and exits with code 1 if any fails. Use it to compare models, or to check a change to the instructions. Models vary between runs, so repeat it before trusting a small difference. RAG is not covered. Evals are not part of the PyPI package; run them from a clone of the repository.
+At the end, the script prints pass or fail, time and tokens per question, and exits with code 1 if any fails. Use it to compare models, or to check a change to the instructions. Models vary between runs, so repeat it before trusting a small difference. RAG is not covered. Evals are not part of the PyPI package; run them from a clone of the repository.
 
 ## Roadmap
 

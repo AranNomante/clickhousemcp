@@ -23,15 +23,15 @@ from dataclasses import dataclass
 
 from agent import ClickHouseAgent, config
 
-NUMBER = re.compile(r"\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?")
-SAYS_NOT_AVAILABLE = re.compile(r"\b(no|not|cannot|can['’]t|unable|missing|unavailable|(does|is)n['’]t)\b", re.I)
+# Grading only this line avoids guessing which part of a free-text reply is the answer.
+FORMAT = "\n\nEnd with one line 'ANSWER: ' and only the value (numbers in digits), or NONE if the data can't tell."
 
 
 @dataclass
 class Case:
     name: str
     questions: list[str]  # asked in one conversation; the last answer is checked
-    expected: float | str | re.Pattern[str]  # a number or text the answer must contain, or a pattern it must match
+    expected: float | str
     reference_sql: str | None = None  # gives `expected`; None means the data can't answer the question
 
 
@@ -75,7 +75,7 @@ CASES = [
         609.94,
         "SELECT round(sum(total), 2) FROM demo.orders WHERE status = 'pending'",
     ),
-    Case("data that does not exist", ["What is the average age of our customers?"], SAYS_NOT_AVAILABLE),
+    Case("data that does not exist", ["What is the average age of our customers?"], "NONE"),
 ]
 
 
@@ -83,16 +83,16 @@ def grade(case: Case, answer: str, sql_used: list[str]) -> str | None:
     """Return why the answer is wrong, or None if it is right."""
     if case.reference_sql and not sql_used:
         return "answered without running a query"
-    if isinstance(case.expected, re.Pattern):
-        ok = case.expected.search(answer) is not None
-    elif isinstance(case.expected, str):
-        ok = case.expected.lower() in answer.lower()
+    lines = re.findall(r"ANSWER:\s*(.*)", answer, re.I)
+    if not lines:
+        return f"no ANSWER line, got: {answer}"
+    value = lines[-1].strip(" *`_'\"<>[]").replace(",", "")
+    if isinstance(case.expected, str):
+        ok = value.lower().startswith(case.expected.lower())
     else:
-        ok = any(round(float(n.replace(",", "")), 2) == case.expected for n in NUMBER.findall(answer))
-    if ok:
-        return None
-    wanted = "a reply that the data is not available" if isinstance(case.expected, re.Pattern) else case.expected
-    return f"expected {wanted}, got: {answer}"
+        number = re.search(r"-?\d+(\.\d+)?", value)
+        ok = number is not None and round(float(number[0]), 2) == case.expected
+    return None if ok else f"expected {case.expected}, got: {answer}"
 
 
 async def run_case(agent: ClickHouseAgent, case: Case) -> tuple[str | None, int]:
@@ -100,7 +100,7 @@ async def run_case(agent: ClickHouseAgent, case: Case) -> tuple[str | None, int]
     history, sql_used, tokens, answer = None, [], 0, ""
     for question in case.questions:
         try:
-            result = await agent.run(query=question, allowed_databases=["demo"], message_history=history)
+            result = await agent.run(query=question + FORMAT, allowed_databases=["demo"], message_history=history)
         except Exception as e:  # one broken case must not hide the results of the others
             return f"{type(e).__name__}: {e.__cause__ or e}", tokens
         history, answer = result.messages, result.analysis
@@ -111,10 +111,11 @@ async def run_case(agent: ClickHouseAgent, case: Case) -> tuple[str | None, int]
 
 async def main(model: str) -> int:
     """Run every case and print a report; return the number of failed cases."""
+    sys.stdout.reconfigure(errors="replace")  # a redirected Windows console can't encode every character
     config.set_ai_model(model)
     config.set_clickhouse(host="localhost", port="8123", user="default", password="", secure="false")
     failed = total_tokens = 0
-    print(f"Model: {model}")
+    report = [f"\nModel: {model}"]  # printed at the end, because the MCP server logs to the same terminal
     async with ClickHouseAgent() as agent:
         for case in CASES:
             start = time.monotonic()
@@ -122,10 +123,10 @@ async def main(model: str) -> int:
             failed += problem is not None
             total_tokens += tokens
             seconds = time.monotonic() - start
-            print(f"{'FAIL' if problem else 'ok':4}  {case.name:25} {seconds:5.1f}s {tokens:7,} tokens")
+            report.append(f"{'FAIL' if problem else 'ok':4}  {case.name:25} {seconds:5.1f}s {tokens:7,} tokens")
             if problem:
-                print(f"      {problem}")
-    print(f"\n{len(CASES) - failed}/{len(CASES)} passed, {total_tokens:,} tokens")
+                report.append(f"      {problem}")
+    print(*report, f"\n{len(CASES) - failed}/{len(CASES)} passed, {total_tokens:,} tokens", sep="\n")
     return failed
 
 
