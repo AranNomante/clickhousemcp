@@ -97,7 +97,24 @@ async def main():
         r2 = await agent.run(query="which products are selling fastest?", message_history=r1.messages)
 ```
 
+If the subprocess dies, calls that hit the dead one raise `MCPConnectionError`, and the next call starts a new one. After that, each call starts its own subprocess, which is slower. Leave the `async with` block and enter it again to keep one running.
+
+### Streaming
+
+`run_stream()` yields each agent step as it completes. If you may stop early, wrap it in `aclosing()` so the run and its MCP subprocess are shut down right away:
+
+```python
+from contextlib import aclosing
+
+async with aclosing(agent.run_stream(query="how many orders?")) as stream:
+    async for node in stream:
+        print(node)
+print(agent.last_sql_used)
+```
+
 ### Parallel queries
+
+`run_batch()` runs up to 10 questions at the same time. Each agent also sends at most 10 SQL queries to `mcp-clickhouse` at once, which is what it can execute in parallel; the rest wait without using up their query timeout.
 
 ```python
 async with ClickHouseAgent() as agent:
@@ -133,12 +150,15 @@ config.set_clickhouse(
 )
 ```
 
+`use_connection()` clears `database`, `role` and `verify`, because they belong to the previous server. Set them afterwards if the new connection needs them.
+
 ### Query result cache
 
 ```python
 agent = ClickHouseAgent(enable_cache=True)
 result = await agent.run(query="how many orders?", allowed_databases=["demo"])
-# identical call returns instantly from cache (stateless queries only)
+# identical call returns instantly from cache for 5 minutes (stateless queries only, latest 256 kept,
+# answers after a failed query are not cached)
 ```
 
 ### Lifecycle reset
@@ -208,7 +228,7 @@ print(result.analysis, result.sql_used, [s.doc_id for s in result.sources])
 
 **Queries are read-only.** `mcp-clickhouse` runs every query with ClickHouse's `readonly` setting unless `CLICKHOUSE_ALLOW_WRITE_ACCESS=true` is set for the server, so the agent cannot modify data.
 
-**Allow-lists scope discovery; they are not an access control.** `allowed_databases` and `allowed_tables` filter what the `list_databases` and `list_tables` tools return, which keeps the model focused on the right tables. They do **not** inspect the SQL passed to `run_query`: a model that writes `SELECT * FROM other_db.other_table` directly can still read it.
+**Allow-lists scope discovery; they are not an access control.** `allowed_databases` and `allowed_tables` filter what the `list_databases` and `list_tables` tools return, which keeps the model focused on the right tables. An `allowed_tables` pattern that matches more than 50 tables lists them by name only. They do **not** inspect the SQL passed to `run_query`: a model that writes `SELECT * FROM other_db.other_table` directly can still read it.
 
 **To restrict what can be read, use ClickHouse permissions.** Connect with a ClickHouse user that only has `SELECT` grants on the data the agent may see:
 
@@ -222,7 +242,7 @@ ClickHouse then rejects any query outside those grants, whatever SQL the model g
 
 ## Message History & Summarization
 
-Pass `message_history` between calls for multi-turn conversations. When the conversation's context size (the latest response's token usage) exceeds `summarize_config.token_limit`, the history is replaced by a short summary written by a separate summarizer agent. The summarizer can use a different provider from the main agent; give it its own key, or summarization is skipped with a warning. The default limit is 50,000 tokens:
+Pass `message_history` between calls for multi-turn conversations. When the conversation's context size (the latest response's token usage) exceeds `summarize_config.token_limit`, the history is replaced by a short summary written by a separate summarizer agent. The summarizer can use a different provider from the main agent; give it its own key, or summarization is skipped with a warning. If the summarizer fails, the run continues with the full history. The default limit is 50,000 tokens:
 
 ```python
 summarize_config.set_token_limit(20000)
@@ -275,6 +295,18 @@ except ClickHouseMCPError:
 
 All dependencies are managed via `pyproject.toml`.
 
+## Evals
+
+The tests use scripted models, so they can't tell how well a real model answers. The evals do: they ask a real model questions about the demo data (counts, sums, dates, a join, a follow-up question, and one the data can't answer) and compare the value in the reply's last line (`ANSWER: ...`) with the known one. They need the local ClickHouse from above, an API key, and use paid tokens:
+
+```bash
+docker compose up -d
+GOOGLE_API_KEY=... python evals/run_evals.py
+OPENAI_API_KEY=... python evals/run_evals.py --model openai-chat:gpt-4o-mini
+```
+
+At the end, the script prints pass or fail, time and tokens per question, and exits with code 1 if any fails. Use it to compare models, or to check a change to the instructions. Models vary between runs, so repeat it before trusting a small difference. RAG is not covered. Evals are not part of the PyPI package; run them from a clone of the repository.
+
 ## Roadmap
 
 ### ✅ Done (0.11.x)
@@ -319,6 +351,15 @@ All dependencies are managed via `pyproject.toml`.
 - `config.use_connection()` presets, `run_batch(return_exceptions=True)`, `last_sql_used`
 - Provider derived from the model prefix; explicit API keys override env vars
 - Wire tests against a fake OpenAI-compatible server; live tests for roles and timeouts
+
+### ✅ 0.14 — Vector search, RAG and reliability
+
+- Vector search and RAG over documents stored in ClickHouse (`VectorStore`, `ClickHouseAgent(vector_store=...)`)
+- Cancelled runs and streams stopped early no longer leave the MCP server running; a crashed server is replaced on the next run
+- At most 10 SQL queries at a time per agent, so large batches and many users no longer cause query timeouts
+- Result cache expires after 5 minutes and is limited to 256 entries
+- Full `allowed_tables` listings for patterns that match more than 50 tables
+- Evals that grade a real model on the demo data
 
 ### 🚧 Next
 

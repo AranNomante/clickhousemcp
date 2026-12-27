@@ -5,6 +5,7 @@ production code path: pydantic-ai -> stdio -> mcp-clickhouse tools -> JSON seria
 Only the HTTP client that would talk to a ClickHouse server is replaced by an in-memory catalog.
 """
 
+import os
 import re
 from types import SimpleNamespace
 from typing import Any
@@ -12,7 +13,7 @@ from typing import Any
 import mcp_clickhouse.mcp_server as srv
 
 CATALOG: dict[str, list[str]] = {
-    "default": [],
+    "default": [f"event_{i:04d}" for i in range(1060)],  # several list_tables pages
     "demo": ["orders", "products"],
     "secret": ["salaries"],
 }
@@ -47,6 +48,8 @@ class FakeClient:
         if "FROM system.tables" in sql and sql.strip().startswith("SELECT name"):
             names = CATALOG.get(db or "", [])
             like = _quoted(sql, r"name LIKE")
+            if like == "unreachable":
+                raise ConnectionError("ClickHouse is down")
             if like is not None:
                 names = [n for n in names if _like_to_regex(like).match(n)]
             return SimpleNamespace(result_rows=[[n] for n in names], column_names=["name"])
@@ -62,6 +65,10 @@ class FakeClient:
             table = _quoted(sql, r"table\s*=")
             cols = ["database", "table", "name", "column_type", "default_kind", "default_expression", "comment"]
             return SimpleNamespace(result_rows=[[db, table, "id", "UInt64", "", "", ""]], column_names=cols)
+        if "CRASH_SERVER" in sql:
+            os._exit(1)
+        if "BROKEN_QUERY" in sql:
+            raise ConnectionError("ClickHouse is down")
         # run_query: return a recognizable row so tests can tell whether the query executed.
         return SimpleNamespace(result_rows=[["EXECUTED", sql]], column_names=["status", "query"])
 

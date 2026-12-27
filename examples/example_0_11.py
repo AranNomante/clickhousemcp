@@ -92,7 +92,7 @@ async def demo_cache() -> None:
     cached_ms = (time.perf_counter() - t0) * 1000
 
     print(f"First call:  {first_ms:.0f}ms  — {result1.analysis}")
-    print(f"Cached call: {cached_ms:.0f}ms  — same object: {result1 is result2}")
+    print(f"Cached call: {cached_ms:.0f}ms  — {result2.analysis}")
 
 
 # ---------------------------------------------------------------------------

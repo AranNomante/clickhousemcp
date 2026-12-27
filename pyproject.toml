@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "clickhouse-mcp-agent"
-version = "0.13.0"
+version = "0.14.0"
 description = "AI agent for ClickHouse database analysis via MCP"
 readme = "README.md"
 license = {text = "MIT"}
@@ -30,6 +30,7 @@ dependencies = [
     "pydantic-ai-slim[mcp,google,openai,anthropic,vertexai,groq,xai,mistral,cohere]==1.96.1",
     "mcp-clickhouse==0.4.0",
     "clickhouse-connect>=0.8.16",
+    "anyio",
 ]
 
 [project.optional-dependencies]
@@ -38,11 +39,6 @@ dev = [
     "pytest-asyncio",
     "ruff",
     "mypy",
-    "types-cachetools"
-]
-examples = [
-    "jupyter",
-    "ipython",
 ]
 logging = [
     "structlog",
@@ -70,6 +66,7 @@ select = ["E", "F", "I", "UP"]
 ignore = []
 
 [tool.pytest.ini_options]
+pythonpath = ["."]  # makes evals/ importable
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [

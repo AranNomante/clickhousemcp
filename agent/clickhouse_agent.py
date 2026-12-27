@@ -9,13 +9,16 @@ import contextvars
 import json
 import logging
 import sys
-from collections.abc import AsyncGenerator
+import time
+from collections.abc import AsyncGenerator, Coroutine
 from dataclasses import dataclass, field, replace
-from typing import Any, Literal, overload
+from typing import Annotated, Any, Literal, overload
 
+import anyio
+from pydantic import Field
 from pydantic_ai import Agent, FunctionToolset
 from pydantic_ai.mcp import CallToolFunc, MCPServerStdio, RunContext
-from pydantic_ai.messages import ModelMessage, ModelResponse
+from pydantic_ai.messages import ModelMessage, ModelResponse, RetryPromptPart
 from pydantic_ai.usage import RunUsage
 
 from agent.default_instruction import RAG_INSTRUCTIONS, DefaultInstructions
@@ -36,11 +39,17 @@ _sql_used_var: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar
 _sources_var: contextvars.ContextVar[list[SearchResult] | None] = contextvars.ContextVar("_sources", default=None)
 
 _MAX_SEARCH_RESULTS = 20
+# mcp-clickhouse runs 10 queries at a time, and time spent queued counts towards its query timeout.
+_MAX_CONCURRENT_QUERIES = 10
+_MAX_CONCURRENT_RUNS = 10  # per run_batch() call, to avoid flooding the AI provider
+_CACHE_TTL_SECONDS = 300
+_CACHE_MAX_ENTRIES = 256
 
 
 def _is_connection_error(e: BaseException) -> bool:
-    """MCP stdio failures surface as an anyio TaskGroup exception group."""
-    return type(e).__name__ in ("ExceptionGroup", "BaseExceptionGroup") or "TaskGroup" in str(e)
+    """MCP stdio failures surface as an anyio TaskGroup exception group, or a closed stream once the server died."""
+    names = ("ExceptionGroup", "BaseExceptionGroup", "ClosedResourceError", "BrokenResourceError")
+    return type(e).__name__ in names or "TaskGroup" in str(e)
 
 
 def _copy_result(r: "RunResult") -> "RunResult":
@@ -71,6 +80,20 @@ def _parse_tool_result(result: Any) -> Any:
     return result
 
 
+async def _uninterrupted(cleanup: Coroutine[Any, Any, bool | None]) -> bool | None:
+    """Run ``cleanup`` in its own task, so it finishes even if the caller is cancelled.
+
+    When a web client disconnects or a timeout fires, the cancellation would otherwise interrupt
+    pydantic-ai's shutdown too and leave the MCP subprocess running.
+    """
+    return await asyncio.shield(asyncio.create_task(cleanup))
+
+
+class _MCPServer(MCPServerStdio):
+    async def __aexit__(self, *args: Any) -> bool | None:
+        return await _uninterrupted(super().__aexit__(*args))
+
+
 @dataclass
 class ClickHouseDependencies:
     """Dependencies for ClickHouse connection and MCP server configuration."""
@@ -89,7 +112,7 @@ class ClickHouseOutput:
     """Output structure for ClickHouse agent responses."""
 
     analysis: str
-    confidence: int
+    confidence: Annotated[int, Field(description="Confidence in the analysis: 1 = guess, 10 = certain")]
 
 
 @dataclass
@@ -123,7 +146,8 @@ class ClickHouseAgent:
     _in_context: bool
     _sql_used: list[str]
     _sources: list[SearchResult]
-    _cache: dict[tuple[str, frozenset[str] | None, frozenset[str] | None], "RunResult"]
+    # Values are (expiry on the monotonic clock, result), oldest first.
+    _cache: dict[tuple[str, frozenset[str] | None, frozenset[str] | None], tuple[float, "RunResult"]]
     _enable_cache: bool
 
     def __init__(
@@ -145,8 +169,11 @@ class ClickHouseAgent:
         self._sql_used = []
         self._sources = []
         self._cache = {}
+        # Not asyncio.Semaphore: that one can't be reused across asyncio.run() calls.
+        self._query_slots = anyio.Semaphore(_MAX_CONCURRENT_QUERIES)
         self._enable_cache = enable_cache
         self._vector_store = vector_store
+        self._model: Any = None  # set when a crashed agent is replaced; otherwise config decides
         self._instructions = instructions
         self._retries = retries
         self._output_retries = output_retries
@@ -158,17 +185,18 @@ class ClickHouseAgent:
 
         from .config import apply_api_key, config, provider_from_model
 
-        model: Any = config.ai_model
+        model: Any = self._model or config.ai_model
 
         # Export the API key now (not at __init__) so keys set after construction still apply.
-        apply_api_key(config.model_api, provider_from_model(config.ai_model) or config.model_provider)
+        if self._model is None:
+            apply_api_key(config.model_api, provider_from_model(config.ai_model) or config.model_provider)
 
         # Initialize MCP server and agent when first needed
         # MCPServerStdio is deprecated in pydantic-ai 1.102+ but the replacement
         # (MCPToolset + StdioTransport) requires fastmcp>=2.14 which conflicts with
         # mcp-clickhouse's fastmcp constraint. Revisit when mcp-clickhouse upgrades.
         # Launch via this interpreter so it works without the venv's scripts dir on PATH.
-        self.server = MCPServerStdio(  # type: ignore[deprecated]
+        self.server = _MCPServer(
             sys.executable,
             args=["-m", "mcp_clickhouse.main"],
             env=self.env,
@@ -195,21 +223,43 @@ class ClickHouseAgent:
         )
 
     async def __aenter__(self) -> "ClickHouseAgent":
-        """Enter persistent-server mode: MCP subprocess starts once and stays running."""
+        """Enter persistent-server mode: MCP subprocess starts once and stays running.
+
+        If the subprocess dies, runs that hit it raise ``MCPConnectionError`` and later runs each start
+        their own; leave and re-enter to get a persistent one again.
+        """
         self._ensure_agent()
         if self.agent is None:
             raise MCPConnectionError("Agent failed to initialize.")
-        await self.agent.__aenter__()
+        try:
+            await self.agent.__aenter__()
+        except Exception as e:
+            raise MCPConnectionError("MCP server failed to start.") from e
         self._in_context = True
         return self
 
     async def __aexit__(self, *args: Any) -> None:
         """Exit persistent-server mode and shut down the MCP subprocess."""
-        if self.agent is not None:
-            await self.agent.__aexit__(*args)
+        try:
+            if self._in_context and self.agent is not None:
+                await _uninterrupted(self.agent.__aexit__(*args))
+        finally:
+            self._in_context = False
+            self._model = None
+            self.server = None
+            self.agent = None
+
+    async def _discard(self, broken: Agent[ClickHouseDependencies, ClickHouseOutput] | None) -> None:
+        """Forget an agent whose MCP server died, so the next run starts a new one."""
+        if broken is None or self.agent is not broken:
+            return  # already replaced; a late error must not discard the replacement
+        entered = self._in_context
         self._in_context = False
+        self._model = broken.model  # config may have been changed for another agent since
         self.server = None
         self.agent = None
+        if entered:
+            await _uninterrupted(broken.__aexit__(None, None, None))
 
     async def reset(self) -> None:
         """Tear down and reset the agent so the next run() re-initializes from scratch.
@@ -222,6 +272,7 @@ class ClickHouseAgent:
                 await self.agent.__aexit__(None, None, None)
             except Exception:
                 pass
+        self._model = None
         self.server = None
         self.agent = None
         self._in_context = False
@@ -244,15 +295,6 @@ class ClickHouseAgent:
         # Ensure we always pass a concrete list to the processor
         concrete_history: list[ModelMessage] = message_history or []
         return await history_processor(total_tokens, concrete_history, config.model_provider)
-
-    def _get_clickhouse_params(self) -> dict[str, str]:
-        return dict(
-            host=self.env["CLICKHOUSE_HOST"],
-            port=self.env["CLICKHOUSE_PORT"],
-            user=self.env["CLICKHOUSE_USER"],
-            password=self.env["CLICKHOUSE_PASSWORD"],
-            secure=self.env["CLICKHOUSE_SECURE"],
-        )
 
     def _get_clickhouse_deps(
         self,
@@ -300,18 +342,38 @@ class ClickHouseAgent:
         message_history: list[ModelMessage] | None = None,
         query: str = "SHOW_TABLES",
     ) -> RunResult:
+        return await self._run(
+            query=query,
+            allowed_tables=allowed_tables,
+            allowed_databases=allowed_databases,
+            message_history=message_history,
+            summarize=True,
+        )
+
+    async def _run(
+        self,
+        *,
+        query: str,
+        allowed_tables: list[str] | None,
+        allowed_databases: list[str] | None,
+        message_history: list[ModelMessage] | None,
+        summarize: bool,
+    ) -> RunResult:
+        """``run()``, with ``summarize=False`` for a history that was already processed."""
         # Cache lookup — only for stateless (no history) calls.
         # Capture now: _use_history_processor always returns a list (never None),
         # so we can't re-check message_history is None after calling it.
         is_stateless = message_history is None
         if self._enable_cache and is_stateless:
-            cache_key = self._make_cache_key(query, allowed_tables, allowed_databases)
-            if cache_key in self._cache:
-                return _copy_result(self._cache[cache_key])
+            cached = self._cache.get(self._make_cache_key(query, allowed_tables, allowed_databases))
+            if cached is not None and time.monotonic() < cached[0]:
+                return _copy_result(cached[1])
 
+        agent: Agent[ClickHouseDependencies, ClickHouseOutput] | None = None
         try:
             self._ensure_agent()
-            if self.agent is None:
+            agent = self.agent
+            if agent is None:
                 raise MCPConnectionError("Agent failed to initialize.")
 
             # Use a per-call list via contextvar so concurrent run() calls on the same
@@ -321,15 +383,18 @@ class ClickHouseAgent:
             token = _sql_used_var.set(local_sql)
             sources_token = _sources_var.set(local_sources)
             try:
-                message_history = await self._use_history_processor(message_history)
+                if summarize:
+                    message_history = await self._use_history_processor(message_history)
                 deps = self._get_clickhouse_deps(allowed_tables=allowed_tables, allowed_databases=allowed_databases)
-                agent = self.agent
                 if self._in_context:
                     # MCP server is already running — call directly without restarting it.
                     result = await agent.run(query, deps=deps, message_history=message_history)
                 else:
-                    async with agent:
+                    await agent.__aenter__()
+                    try:
                         result = await agent.run(query, deps=deps, message_history=message_history)
+                    finally:
+                        await _uninterrupted(agent.__aexit__(None, None, None))
             finally:
                 _sql_used_var.reset(token)
                 _sources_var.reset(sources_token)
@@ -346,18 +411,25 @@ class ClickHouseAgent:
                 new_messages=new_messages,
                 usage=usage,
                 analysis=output.analysis,
-                confidence=output.confidence,
+                confidence=min(max(output.confidence, 1), 10),
                 sql_used=list(local_sql),
                 sources=list(local_sources),
             )
-            if self._enable_cache and is_stateless:
-                self._cache[self._make_cache_key(query, allowed_tables, allowed_databases)] = _copy_result(run_result)
+            # A failed tool call can mean an outage, so don't keep serving that answer.
+            tool_failed = any(isinstance(part, RetryPromptPart) for m in new_messages for part in m.parts)
+            if self._enable_cache and is_stateless and not tool_failed:
+                cache_key = self._make_cache_key(query, allowed_tables, allowed_databases)
+                self._cache.pop(cache_key, None)  # re-insert at the end, so the first entry is always the oldest
+                if len(self._cache) >= _CACHE_MAX_ENTRIES:
+                    del self._cache[next(iter(self._cache))]
+                self._cache[cache_key] = (time.monotonic() + _CACHE_TTL_SECONDS, _copy_result(run_result))
             return run_result
         except (MCPConnectionError, AgentExecutionError, VectorStoreError):
             raise
         except Exception as e:
             logger.error("MCP agent execution failed: %s", e)
             if _is_connection_error(e):
+                await self._discard(agent)
                 raise MCPConnectionError(
                     "MCP server connection failed. This might be due to network issues or UV environment conflicts."
                 ) from e
@@ -413,6 +485,7 @@ class ClickHouseAgent:
 
         Each query executes in its own asyncio task with an independent SQL-tracking
         context, so ``RunResult.sql_used`` is correct per-query even under concurrency.
+        At most 10 of them run at the same time; the rest wait their turn.
 
         Prefer using ``async with ClickHouseAgent() as agent:`` before calling
         ``run_batch()`` to keep the MCP subprocess alive across all queries.
@@ -424,17 +497,19 @@ class ClickHouseAgent:
         # Summarize shared history once, not once per query.
         if message_history:
             message_history = await self._use_history_processor(message_history)
-        tasks = [
-            asyncio.create_task(
-                self.run(
-                    query=q,
+        slots = asyncio.Semaphore(_MAX_CONCURRENT_RUNS)
+
+        async def run_one(query: str) -> RunResult:
+            async with slots:
+                return await self._run(
+                    query=query,
                     allowed_tables=allowed_tables,
                     allowed_databases=allowed_databases,
                     message_history=message_history,
+                    summarize=False,
                 )
-            )
-            for q in queries
-        ]
+
+        tasks = [asyncio.create_task(run_one(q)) for q in queries]
         if return_exceptions:
             return list(await asyncio.gather(*tasks, return_exceptions=True))
         try:
@@ -451,32 +526,47 @@ class ClickHouseAgent:
         message_history: list[ModelMessage] | None = None,
         query: str = "SHOW_TABLES",
     ) -> AsyncGenerator[Any, None]:
+        """Run one query and yield each agent node as it completes.
+
+        To stop early, wrap the generator in ``contextlib.aclosing()`` so the run and its MCP
+        server are shut down right away; after a plain ``break`` that happens a little later.
+        """
         # MCPServerStdio uses reference counting in __aenter__/__aexit__, so entering
         # agent.iter() while already inside `async with agent:` is safe — no double-start.
+        agent: Agent[ClickHouseDependencies, ClickHouseOutput] | None = None
         try:
             self._ensure_agent()
-            if self.agent is None:
+            agent = self.agent
+            if agent is None:
                 raise MCPConnectionError("Agent failed to initialize.")
 
             local_sql: list[str] = []
             local_sources: list[SearchResult] = []
-            token = _sql_used_var.set(local_sql)
-            sources_token = _sources_var.set(local_sources)
-            try:
-                message_history = await self._use_history_processor(message_history)
-                deps = self._get_clickhouse_deps(allowed_tables=allowed_tables, allowed_databases=allowed_databases)
-                agent = self.agent
+            message_history = await self._use_history_processor(message_history)
+            deps = self._get_clickhouse_deps(allowed_tables=allowed_tables, allowed_databases=allowed_databases)
+            nodes: asyncio.Queue[Any] = asyncio.Queue()
+            keep_going: asyncio.Queue[None] = asyncio.Queue()
 
-                async with agent.iter(
-                    query,
-                    deps=deps,
-                    message_history=message_history,
-                ) as agent_run:
+            # The run gets its own task: its cancel scopes and contextvars must not live in the
+            # caller's task, which may abandon this generator or close it from another task.
+            async def pump() -> None:
+                _sql_used_var.set(local_sql)
+                _sources_var.set(local_sources)
+                async with agent.iter(query, deps=deps, message_history=message_history) as agent_run:
                     async for node in agent_run:
-                        yield node
+                        nodes.put_nowait(node)
+                        await keep_going.get()  # don't start the next step before the caller asks for it
+
+            task = asyncio.create_task(pump())
+            task.add_done_callback(lambda _: nodes.put_nowait(None))  # None marks the end
+            try:
+                while (node := await nodes.get()) is not None:
+                    yield node
+                    keep_going.put_nowait(None)
+                await task  # raise the run's error, if any
             finally:
-                _sql_used_var.reset(token)
-                _sources_var.reset(sources_token)
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
                 self._sql_used = local_sql
                 self._sources = local_sources
 
@@ -485,6 +575,7 @@ class ClickHouseAgent:
         except Exception as e:
             logger.error("MCP agent execution failed: %s", e)
             if _is_connection_error(e):
+                await self._discard(agent)
                 raise MCPConnectionError(
                     "MCP server connection failed. This might be due to network issues or UV environment conflicts."
                 ) from e
@@ -564,9 +655,8 @@ class ClickHouseAgent:
             else:
                 self._sql_used.append(query_arg)
 
-        result = await call_tool_func(tool_name, tool_args, None)
-
-        return result
+        async with self._query_slots:
+            return await call_tool_func(tool_name, tool_args, None)
 
     async def list_tables_multi(
         self,
@@ -574,11 +664,35 @@ class ClickHouseAgent:
         database: str,
         allowed_tables: list[str],
     ) -> list[dict[str, Any]]:
-        # Build tasks: one call per allowed table/pattern
-        tasks = [call_tool_func("list_tables", {"database": database, "like": pat}, None) for pat in allowed_tables]
+        async def fetch(**args: Any) -> tuple[list[Any], str | None]:
+            page = _parse_tool_result(await call_tool_func("list_tables", {"database": database, **args}, None))
+            # mcp-clickhouse returns {"tables": [...], ...}; fall back to raw list for compat
+            if not isinstance(page, dict):
+                page = {"tables": page}
+            tables = page.get("tables")
+            return (tables if isinstance(tables, list) else []), page.get("next_page_token")
 
-        # Run all concurrently; keep going even if one pattern fails
-        results = await asyncio.gather(*tasks, return_exceptions=True)
+        async def list_pattern(pattern: str) -> list[Any]:
+            tables, token = await fetch(like=pattern)
+            if not token:
+                return tables
+            # More than one page (50 tables): full details could exceed the model's context, so list
+            # every table by name only. The merged list can't carry page tokens, so read all pages.
+            names: list[Any] = []
+            token = None
+            while True:
+                tables, token = await fetch(
+                    like=pattern, include_detailed_columns=False, page_size=1000, page_token=token
+                )
+                names.extend({"database": t.get("database"), "name": t.get("name")} for t in tables)
+                if not token:
+                    return names
+
+        # Run all concurrently; keep going if one pattern fails, but don't report an outage as "no tables"
+        results = await asyncio.gather(*(list_pattern(pat) for pat in allowed_tables), return_exceptions=True)
+        errors = [r for r in results if isinstance(r, BaseException)]
+        if errors and len(errors) == len(results):
+            raise errors[0]
 
         # Merge + de-dupe by (db, name)
         seen: set[tuple[Any, Any]] = set()
@@ -586,12 +700,6 @@ class ClickHouseAgent:
         for batch in results:
             if isinstance(batch, BaseException):
                 logger.warning("list_tables call failed for one pattern: %s", batch)
-                continue
-            batch = _parse_tool_result(batch)
-            # mcp-clickhouse returns {"tables": [...], ...}; fall back to raw list for compat
-            if isinstance(batch, dict):
-                batch = batch.get("tables", [])
-            if not isinstance(batch, list):
                 continue
             for r in batch:
                 if not isinstance(r, dict):

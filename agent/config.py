@@ -61,18 +61,8 @@ class ModelAPIConfig:
     CO_API_KEY: str | None = None
 
     def set_api_key(self, provider: str, key: str) -> None:
-        provider_map = {
-            "openai": "OPENAI_API_KEY",
-            "anthropic": "ANTHROPIC_API_KEY",
-            "google": "GOOGLE_API_KEY",
-            "grok": "GROK_API_KEY",
-            "xai": "XAI_API_KEY",
-            "groq": "GROQ_API_KEY",
-            "mistral": "MISTRAL_API_KEY",
-            "co": "CO_API_KEY",
-        }
-        attr = provider_map.get(provider.lower())
-        if attr:
+        attr = f"{provider.upper()}_API_KEY"
+        if hasattr(self, attr):
             setattr(self, attr, key)
             logger.info(f"Set API key for {provider}.")
         else:
@@ -223,12 +213,17 @@ class EnvConfig:
         self.model_api.set_api_key(provider, key)
 
     def use_connection(self, connection: "ClickHouseConfig | str") -> None:
-        """Apply a ClickHouse connection: a ``ClickHouseConfig`` or a preset name ("playground", "local")."""
+        """Apply a ClickHouse connection: a ``ClickHouseConfig`` or a preset name ("playground", "local").
+
+        Clears ``database``, ``role`` and ``verify``, which belong to the previous server. Set them
+        again with ``set_clickhouse()`` afterwards if the new connection needs them.
+        """
         if isinstance(connection, str):
             preset = ClickHouseConnections.get_config(connection)
             if preset is None:
                 raise ValueError(f"Unknown connection preset: {connection!r}")
             connection = preset
+        self.clickhouse_database = self.clickhouse_role = self.clickhouse_verify = None
         self.set_clickhouse(
             host=connection.host,
             port=connection.port,

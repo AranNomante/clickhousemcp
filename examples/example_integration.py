@@ -15,8 +15,6 @@ import time
 from agent.clickhouse_agent import ClickHouseAgent
 from agent.exceptions import AgentExecutionError, MCPConnectionError
 
-config_done = False
-
 
 def setup() -> None:
     from agent.config import config
@@ -134,10 +132,10 @@ async def test_cache() -> None:
     r2 = await agent.run(query=query, allowed_databases=["demo"])
     cached_ms = (time.perf_counter() - t0) * 1000
 
-    assert r1 is r2, "cache miss — same object expected"
+    assert r1.analysis == r2.analysis, "cache miss — same answer expected"
     assert cached_ms < 50, f"cached call took {cached_ms:.0f}ms, expected <50ms"
     ok(f"first: {first_ms:.0f}ms")
-    ok(f"cached: {cached_ms:.1f}ms  (same object: {r1 is r2})")
+    ok(f"cached: {cached_ms:.1f}ms")
 
 
 # ---------------------------------------------------------------------------

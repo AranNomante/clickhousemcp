@@ -1,18 +1,45 @@
 
 # Changelog
 
-## [Unreleased]
+## [0.14.0] - 2026-12-27
 
 ### Added
 
 - **Vector search:** `VectorStore` chunks, embeds and stores documents in a ClickHouse table, with `add_documents()`, `search()` (optional metadata filter) and `delete_documents()`. Searches are exact by default; `vector_index=True` adds an HNSW index.
 - **RAG:** `ClickHouseAgent(vector_store=...)` gives the agent a `search_documents` tool. Retrieved chunks are returned in `RunResult.sources` and `ClickHouseAgent.last_sources`.
 - `config.set_embedding_model()`, `chunk_text()`, `VectorStoreError` and `examples/example_rag.py`.
-- `clickhouse-connect` is now a direct dependency (it was already installed by `mcp-clickhouse`).
+- `clickhouse-connect` is now a direct dependency (it was already installed by `mcp-clickhouse`). So is `anyio`.
+- **Evals:** `evals/run_evals.py` asks a real model eight kinds of questions about the demo data and grades the answers. It runs from a clone of the repository and needs an API key.
+
+### Changed
+
+- `config.use_connection()` clears `database`, `role` and `verify`, so options of the previous server (including `verify=False`) are not sent to the new one. Set them after the call if you need them.
+- Cached results (`enable_cache=True`) expire after 5 minutes, and only the latest 256 are kept. Answers from runs with a failed tool call are not cached.
+- An agent sends at most 10 SQL queries to `mcp-clickhouse` at a time, which is what it runs in parallel. Extra queries used to wait there and time out. `run_batch()` also runs at most 10 questions at a time.
+- `confidence` is now described to the model as a 1–10 scale, and `RunResult.confidence` is limited to it.
+- `docker-compose.yml` publishes ClickHouse on localhost only.
+
+### Fixed
+
+- **Stopping `run_stream()` early** left the MCP subprocess running and could cancel the caller's task or raise `GeneratorExit` in it.
+- **Cancelling a run** (a web client disconnects, a timeout fires) could leave the MCP subprocess running.
+- **A dead MCP server** in persistent mode raised `AgentExecutionError`, and a failed start with `async with` raised a raw `ExceptionGroup`. Both now raise `MCPConnectionError`, and the next run starts a new server. Before, a shared agent kept using the dead one while runs overlapped.
+- **`allowed_tables` listings** returned only the first 50 tables per pattern. Patterns that match more now list every table by name only. They also reported "no tables" when ClickHouse was unreachable.
+- A summarizer failure no longer fails the run; it continues with the full history. `run_batch()` tries the summarizer once per batch.
+- `examples/example_integration.py` failed at the cache step.
+
+### Removed
+
+- The unused `examples` extra (`jupyter`, `ipython`), `.env.example` (nothing read it) and `.flake8`.
+
+### Security
+
+- Releases are published from a separate job, so tests and dev tools no longer run with permission to publish to PyPI. The package is built in a clean job without them.
 
 ### Tests
 
 - Offline tests for chunking and agent wiring, and live tests for vector search against real ClickHouse, using a deterministic embedding model (no API key).
+- Contract tests for `run_stream()`, cancellation, MCP server crashes and startup failures, table paging and cache expiry.
 - Ignore the `opentelemetry._logs` deprecation warning raised while importing pydantic-ai, which broke test collection on fresh installs with opentelemetry 1.46.
 
 ---
