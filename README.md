@@ -352,6 +352,15 @@ The script prints pass or fail, time and tokens per question, and exits with cod
 - Provider derived from the model prefix; explicit API keys override env vars
 - Wire tests against a fake OpenAI-compatible server; live tests for roles and timeouts
 
+### ✅ 0.14 — Vector search, RAG and reliability
+
+- Vector search and RAG over documents stored in ClickHouse (`VectorStore`, `ClickHouseAgent(vector_store=...)`)
+- Cancelled runs and streams stopped early no longer leave the MCP server running; a crashed server is replaced on the next run
+- At most 10 SQL queries at a time per agent, so large batches and many users no longer cause query timeouts
+- Result cache expires after 5 minutes and is limited to 256 entries
+- Full `allowed_tables` listings for patterns that match more than 50 tables
+- Evals that grade a real model on the demo data
+
 ### 🚧 Next
 
 - Migrate to pydantic-ai 2.x (`MCPToolset`) and `mcp-clickhouse` 0.7
