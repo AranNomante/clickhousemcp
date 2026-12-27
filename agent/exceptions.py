@@ -15,3 +15,7 @@ class AgentExecutionError(ClickHouseMCPError):
 
 class HistoryProcessorError(ClickHouseMCPError):
     """Raised when the history summarization agent fails."""
+
+
+class VectorStoreError(ClickHouseMCPError):
+    """Raised when embedding, storing or searching documents fails."""

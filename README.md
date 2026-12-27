@@ -22,6 +22,7 @@ A single MCP server (`mcp-clickhouse`) driven by a single agent instance. You ca
 - Parallel queries via `run_batch()`
 - Lifecycle reset via `reset()`
 - Query result cache via `enable_cache=True`
+- Vector search and RAG over your documents, stored in ClickHouse (`VectorStore`)
 - Typed exception hierarchy for reliable error handling
 - Optional `structlog` integration (`pip install ".[logging]"`)
 
@@ -53,6 +54,7 @@ GOOGLE_API_KEY=... python examples/example_minimal.py
 GOOGLE_API_KEY=... python examples/example_stream.py
 GOOGLE_API_KEY=... python examples/example_0_11.py
 GOOGLE_API_KEY=... python examples/example_integration.py
+GOOGLE_API_KEY=... python examples/example_rag.py
 ```
 
 The `docker/init.sql` file seeds `demo.orders` (25 orders, May 2026) and `demo.products` (10 products across Electronics, Sports, Home, Books) automatically on first start.
@@ -170,6 +172,38 @@ config.set_ai_model("groq:llama-3.3-70b-versatile")
 config.set_model_api_key("groq", "your_key")
 ```
 
+## Vector Search and RAG
+
+`VectorStore` splits documents into chunks, embeds them and keeps them in a ClickHouse table. Use it on its own for semantic search, or pass it to the agent so it can answer from documents and SQL together:
+
+```python
+from agent import ClickHouseAgent, Document, VectorStore, config
+
+config.set_embedding_model("openai:text-embedding-3-small")  # default: google:gemini-embedding-001
+config.set_model_api_key("openai", "your_key")
+
+store = VectorStore("documents", database="demo")
+await store.add_documents(
+    [Document(id="returns-policy", text="Orders can be returned within 30 days...", metadata={"kind": "policy"})]
+)
+
+# Vector search
+hits = await store.search("can I send my shoes back?", limit=5, metadata_filter={"kind": "policy"})
+print(hits[0].score, hits[0].doc_id, hits[0].text)
+
+# RAG: the agent gets a search_documents tool and decides when to use it
+agent = ClickHouseAgent(vector_store=store)
+result = await agent.run(query="How many running shoes did we sell, and can customers return them?")
+print(result.analysis, result.sql_used, [s.doc_id for s in result.sources])
+```
+
+- **Embedding models:** Google, OpenAI and Cohere work out of the box, using the same API keys as chat models. Any other [pydantic-ai embedding model](https://ai.pydantic.dev/embeddings/) can be passed as `embedding_model=`. Anthropic, Groq and Mistral models can't be used for embeddings here, so pair them with one of the others.
+- **Changing models:** a table only works with the embedding model and vector size it was created with; anything else raises `VectorStoreError`. Re-embed into a new table to switch.
+- **Updating:** adding a document with an existing `id` replaces it. `delete_documents([...])` removes documents.
+- **Scale:** searches are exact by default. For large tables, `VectorStore(..., vector_index=True)` creates the table with an approximate HNSW index (ClickHouse 25.8+). Searches with `metadata_filter` don't use the index, so that no matches are missed.
+- **Permissions:** `add_documents()` writes directly to ClickHouse and needs `CREATE TABLE`, `INSERT`, `SELECT` and `ALTER DELETE` on the table; searching only needs `SELECT`. The agent itself stays read-only. To keep its user read-only too, load documents through a store with its own `connection=ClickHouseConfig(...)`.
+- **Allow-lists:** a store passed to the agent is searchable whatever `allowed_databases` and `allowed_tables` say, except that `allowed_tables=[]` blocks it along with every other tool. Only add documents that everyone using that agent may read.
+
 ## Security
 
 **Queries are read-only.** `mcp-clickhouse` runs every query with ClickHouse's `readonly` setting unless `CLICKHOUSE_ALLOW_WRITE_ACCESS=true` is set for the server, so the agent cannot modify data.
@@ -208,14 +242,15 @@ Each call to `ClickHouseAgent.run()` returns a `RunResult`:
 | `messages` | Full (possibly pruned/summarized) message history |
 | `new_messages` | Only messages created in the latest turn |
 | `last_message` | The last message in the conversation |
-| `usage` | Token/usage statistics for the run |
+| `usage` | Token/usage statistics for the run (embedding requests not included) |
+| `sources` | Document chunks retrieved during the run, when the agent has a `VectorStore` |
 
 ## Error Handling
 
 All errors raise from a typed hierarchy so you can catch at the right level:
 
 ```python
-from agent.exceptions import ClickHouseMCPError, MCPConnectionError, AgentExecutionError
+from agent.exceptions import ClickHouseMCPError, MCPConnectionError, AgentExecutionError, VectorStoreError
 
 try:
     result = await agent.run(query="...")
@@ -224,6 +259,9 @@ except MCPConnectionError:
     ...
 except AgentExecutionError:
     # Agent logic failed during the run
+    ...
+except VectorStoreError:
+    # Embedding, storing or searching documents failed
     ...
 except ClickHouseMCPError:
     # Any library error

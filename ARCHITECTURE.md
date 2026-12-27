@@ -5,11 +5,12 @@ This document describes the architecture of the ClickHouse MCP Agent library.
 
 ## Main Components
 
-- `agent/exceptions.py`: Typed exception hierarchy — `ClickHouseMCPError` (base), `MCPConnectionError`, `AgentExecutionError`, `HistoryProcessorError`.
+- `agent/exceptions.py`: Typed exception hierarchy — `ClickHouseMCPError` (base), `MCPConnectionError`, `AgentExecutionError`, `HistoryProcessorError`, `VectorStoreError`.
 - `agent/config.py`: Runtime configuration for model/provider and ClickHouse. Exposes `EnvConfig` as `config`, connection presets (`ClickHouseConnections`), and summarization config (`SummarizeAgentEnv` as `summarize_config`). No external `.env` required.
 - `agent/clickhouse_agent.py`: Core agent — wires a single `pydantic_ai.Agent` to a single ClickHouse MCP server (`MCPServerStdio`). Defines `ClickHouseDependencies`, `ClickHouseOutput`, and `RunResult`. Handles allow-list enforcement, SQL capture, and persistent-server lifecycle.
 - `agent/default_instruction.py`: Default system prompt. Instructs the agent to prefer application databases (`demo`, `default`) and skip system databases unless asked.
 - `agent/history_processor.py`: Prunes/summarizes message history when token usage exceeds `summarize_config.token_limit`.
+- `agent/vector_store.py`: `VectorStore` — chunks, embeds (via `pydantic_ai.Embedder`) and stores documents in a ClickHouse table, and runs vector search on it. Connects with `clickhouse-connect` directly, because `mcp-clickhouse` queries are read-only.
 - `agent/__init__.py`: Public surface — re-exports agent, configs, history helpers, exceptions, and output types.
 
 ## Query Flow
@@ -40,6 +41,8 @@ This document describes the architecture of the ClickHouse MCP Agent library.
 - **Allow-lists**: Per-call `allowed_tables` and `allowed_databases` scope what the model *discovers*. They do not filter SQL sent to `run_query`; restrict reads with ClickHouse grants (see README → Security).
 - **SQL capture**: `RunResult.sql_used` is populated by intercepting tool call arguments via a `contextvars.ContextVar` — no prompt engineering required, safe for concurrent use.
 - **Persistent server**: `async with ClickHouseAgent()` keeps the MCP subprocess alive across multiple `run()` / `run_batch()` calls; the one-shot pattern starts/stops per call.
+- **RAG**: `ClickHouseAgent(vector_store=...)` adds a `search_documents` tool and `RAG_INSTRUCTIONS`. The model decides when to retrieve; retrieved chunks are collected in `RunResult.sources` through a contextvar, like `sql_used`. The model has no tool that writes documents.
+- **Vector table**: the table comment records the embedding model and vector size, and every store checks it before use. Replacing a document inserts the new version first, then deletes older ones, so failures and concurrent writers never lose it.
 - **Result cache**: `ClickHouseAgent(enable_cache=True)` caches stateless query results in an instance dict keyed by `(query, frozenset(tables), frozenset(databases))`.
 - **Lifecycle reset**: `agent.reset()` tears down the agent and server state; next `run()` re-initializes lazily.
 - **Typed errors**: All library errors inherit from `ClickHouseMCPError` — callers can catch at the base or at specific subtypes.
@@ -62,6 +65,7 @@ agent/
 ├── default_instruction.py  # Default system prompt as a dataclass
 ├── exceptions.py           # Typed exception hierarchy
 ├── history_processor.py    # Token-aware summarization of message history
+├── vector_store.py         # VectorStore, Document, SearchResult, chunk_text
 └── py.typed                # PEP 561 marker
 ```
 
@@ -77,6 +81,7 @@ examples/
 ├── example_minimal.py       # run() against local Docker, any supported provider
 ├── example_stream.py        # run_stream() against local Docker, any supported provider
 ├── example_0_11.py          # 0.11 feature showcase: reset(), run_batch(), cache, structlog
+├── example_rag.py           # vector search and RAG with VectorStore
 └── example_integration.py  # exercises every feature end-to-end with minimal API calls
 ```
 

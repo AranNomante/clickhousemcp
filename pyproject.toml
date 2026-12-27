@@ -29,6 +29,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pydantic-ai-slim[mcp,google,openai,anthropic,vertexai,groq,xai,mistral,cohere]==1.96.1",
     "mcp-clickhouse==0.4.0",
+    "clickhouse-connect>=0.8.16",
 ]
 
 [project.optional-dependencies]
@@ -74,6 +75,7 @@ asyncio_default_fixture_loop_scope = "function"
 filterwarnings = [
     "error::DeprecationWarning",
     "error::PendingDeprecationWarning",
+    "ignore:The opentelemetry._logs module is deprecated:DeprecationWarning",
     "ignore:.*MCPServerStdio.*is deprecated:DeprecationWarning",
 ]
 
