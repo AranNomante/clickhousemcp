@@ -1,6 +1,22 @@
 
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- **Vector search:** `VectorStore` chunks, embeds and stores documents in a ClickHouse table, with `add_documents()`, `search()` (optional metadata filter) and `delete_documents()`. Searches are exact by default; `vector_index=True` adds an HNSW index.
+- **RAG:** `ClickHouseAgent(vector_store=...)` gives the agent a `search_documents` tool. Retrieved chunks are returned in `RunResult.sources` and `ClickHouseAgent.last_sources`.
+- `config.set_embedding_model()`, `chunk_text()`, `VectorStoreError` and `examples/example_rag.py`.
+- `clickhouse-connect` is now a direct dependency (it was already installed by `mcp-clickhouse`).
+
+### Tests
+
+- Offline tests for chunking and agent wiring, and live tests for vector search against real ClickHouse, using a deterministic embedding model (no API key).
+- Ignore the `opentelemetry._logs` deprecation warning raised while importing pydantic-ai, which broke test collection on fresh installs with opentelemetry 1.46.
+
+---
+
 ## [0.13.0] - 2026-11-21
 
 ### Fixed

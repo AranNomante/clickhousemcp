@@ -85,6 +85,7 @@ class EnvConfig:
 
     ai_model: str = "google:gemini-3.1-flash-lite"
     model_provider: str = "google"  # Default provider
+    embedding_model: str = "google:gemini-embedding-001"  # used by VectorStore
     log_level: str = "INFO"
     debug: bool = False
 
@@ -114,6 +115,15 @@ class EnvConfig:
     def set_model_provider(self, provider: str) -> None:
         self.model_provider = provider
         logger.info(f"Model provider set to: {provider}")
+
+    def set_embedding_model(self, model: str) -> None:
+        """Set the default ``VectorStore`` embedding model, e.g. ``"openai:text-embedding-3-small"``.
+
+        It can use a different provider from the main model. Its API key comes from
+        ``model_api`` (see ``set_model_api_key``) or the provider's env var.
+        """
+        self.embedding_model = model
+        logger.info(f"Embedding model set to: {model}")
 
     def mcp_server_env(self) -> dict[str, str]:
         """Environment variables passed to the mcp-clickhouse subprocess."""

@@ -13,13 +13,14 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field, replace
 from typing import Any, Literal, overload
 
-from pydantic_ai import Agent
+from pydantic_ai import Agent, FunctionToolset
 from pydantic_ai.mcp import CallToolFunc, MCPServerStdio, RunContext
 from pydantic_ai.messages import ModelMessage, ModelResponse
 from pydantic_ai.usage import RunUsage
 
-from agent.default_instruction import DefaultInstructions
-from agent.exceptions import AgentExecutionError, MCPConnectionError
+from agent.default_instruction import RAG_INSTRUCTIONS, DefaultInstructions
+from agent.exceptions import AgentExecutionError, MCPConnectionError, VectorStoreError
+from agent.vector_store import SearchResult, VectorStore
 
 try:
     import structlog  # type: ignore[import-not-found]
@@ -31,6 +32,10 @@ except ImportError:
 # Per-task SQL accumulator — set at the start of each run() call so concurrent
 # runs on the same agent instance each track their own SQL independently.
 _sql_used_var: contextvars.ContextVar[list[str] | None] = contextvars.ContextVar("_sql_used", default=None)
+# Same, for document chunks retrieved through search_documents.
+_sources_var: contextvars.ContextVar[list[SearchResult] | None] = contextvars.ContextVar("_sources", default=None)
+
+_MAX_SEARCH_RESULTS = 20
 
 
 def _is_connection_error(e: BaseException) -> bool:
@@ -40,7 +45,13 @@ def _is_connection_error(e: BaseException) -> bool:
 
 def _copy_result(r: "RunResult") -> "RunResult":
     """Shallow-copy a cached RunResult so callers can't mutate the cached lists."""
-    return replace(r, messages=list(r.messages), new_messages=list(r.new_messages), sql_used=list(r.sql_used))
+    return replace(
+        r,
+        messages=list(r.messages),
+        new_messages=list(r.new_messages),
+        sql_used=list(r.sql_used),
+        sources=list(r.sources),
+    )
 
 
 def _parse_tool_result(result: Any) -> Any:
@@ -92,6 +103,7 @@ class RunResult:
     confidence: int
     sql_used: list[str] = field(default_factory=list)
     last_message: ModelMessage | None = None
+    sources: list[SearchResult] = field(default_factory=list)
 
 
 class ClickHouseAgent:
@@ -100,6 +112,9 @@ class ClickHouseAgent:
 
     Supports both one-shot calls (MCP server starts/stops per run) and persistent
     server mode via ``async with ClickHouseAgent() as agent:``.
+
+    With ``vector_store``, the agent also gets a ``search_documents`` tool and can answer from
+    the stored documents (RAG). The chunks it retrieved are in ``RunResult.sources``.
     """
 
     server: MCPServerStdio | None
@@ -107,6 +122,7 @@ class ClickHouseAgent:
     agent: Agent[ClickHouseDependencies, ClickHouseOutput] | None
     _in_context: bool
     _sql_used: list[str]
+    _sources: list[SearchResult]
     _cache: dict[tuple[str, frozenset[str] | None, frozenset[str] | None], "RunResult"]
     _enable_cache: bool
 
@@ -116,6 +132,7 @@ class ClickHouseAgent:
         retries: int = 3,
         output_retries: int = 3,
         enable_cache: bool = False,
+        vector_store: VectorStore | None = None,
     ):
         from .config import config
 
@@ -126,8 +143,10 @@ class ClickHouseAgent:
         self.agent = None
         self._in_context = False
         self._sql_used = []
+        self._sources = []
         self._cache = {}
         self._enable_cache = enable_cache
+        self._vector_store = vector_store
         self._instructions = instructions
         self._retries = retries
         self._output_retries = output_retries
@@ -159,13 +178,18 @@ class ClickHouseAgent:
         if self._instructions is None:
             self._instructions = DefaultInstructions().instructions
 
-        server = self.server  # narrow from MCPServerStdio | None
+        instructions = self._instructions
+        toolsets: list[Any] = [self.server]
+        if self._vector_store is not None:
+            instructions = f"{instructions}\n\n{RAG_INSTRUCTIONS}"
+            toolsets.append(FunctionToolset([self.search_documents]))
+
         self.agent = Agent[ClickHouseDependencies, ClickHouseOutput](  # type: ignore[call-overload]
             model=model,
             deps_type=ClickHouseDependencies,
             output_type=ClickHouseOutput,
-            toolsets=[server],
-            instructions=self._instructions,
+            toolsets=toolsets,
+            instructions=instructions,
             tool_retries=self._retries,
             output_retries=self._output_retries,
         )
@@ -202,6 +226,7 @@ class ClickHouseAgent:
         self.agent = None
         self._in_context = False
         self._sql_used = []
+        self._sources = []
         self._cache = {}
 
     async def _use_history_processor(self, message_history: list[ModelMessage] | None = None) -> list[ModelMessage]:
@@ -292,7 +317,9 @@ class ClickHouseAgent:
             # Use a per-call list via contextvar so concurrent run() calls on the same
             # agent instance each track their own SQL without mixing.
             local_sql: list[str] = []
+            local_sources: list[SearchResult] = []
             token = _sql_used_var.set(local_sql)
+            sources_token = _sources_var.set(local_sources)
             try:
                 message_history = await self._use_history_processor(message_history)
                 deps = self._get_clickhouse_deps(allowed_tables=allowed_tables, allowed_databases=allowed_databases)
@@ -305,7 +332,9 @@ class ClickHouseAgent:
                         result = await agent.run(query, deps=deps, message_history=message_history)
             finally:
                 _sql_used_var.reset(token)
+                _sources_var.reset(sources_token)
                 self._sql_used = local_sql  # keep instance var updated for backward compat
+                self._sources = local_sources
 
             all_messages = result.all_messages()
             new_messages = result.new_messages()
@@ -319,11 +348,12 @@ class ClickHouseAgent:
                 analysis=output.analysis,
                 confidence=output.confidence,
                 sql_used=list(local_sql),
+                sources=list(local_sources),
             )
             if self._enable_cache and is_stateless:
                 self._cache[self._make_cache_key(query, allowed_tables, allowed_databases)] = _copy_result(run_result)
             return run_result
-        except (MCPConnectionError, AgentExecutionError):
+        except (MCPConnectionError, AgentExecutionError, VectorStoreError):
             raise
         except Exception as e:
             logger.error("MCP agent execution failed: %s", e)
@@ -342,6 +372,11 @@ class ClickHouseAgent:
         ``RunResult.sql_used`` there instead.
         """
         return list(self._sql_used)
+
+    @property
+    def last_sources(self) -> list[SearchResult]:
+        """Document chunks retrieved by the most recently finished run; see ``last_sql_used``."""
+        return list(self._sources)
 
     @overload
     async def run_batch(
@@ -424,7 +459,9 @@ class ClickHouseAgent:
                 raise MCPConnectionError("Agent failed to initialize.")
 
             local_sql: list[str] = []
+            local_sources: list[SearchResult] = []
             token = _sql_used_var.set(local_sql)
+            sources_token = _sources_var.set(local_sources)
             try:
                 message_history = await self._use_history_processor(message_history)
                 deps = self._get_clickhouse_deps(allowed_tables=allowed_tables, allowed_databases=allowed_databases)
@@ -439,9 +476,11 @@ class ClickHouseAgent:
                         yield node
             finally:
                 _sql_used_var.reset(token)
+                _sources_var.reset(sources_token)
                 self._sql_used = local_sql
+                self._sources = local_sources
 
-        except (MCPConnectionError, AgentExecutionError):
+        except (MCPConnectionError, AgentExecutionError, VectorStoreError):
             raise
         except Exception as e:
             logger.error("MCP agent execution failed: %s", e)
@@ -450,6 +489,25 @@ class ClickHouseAgent:
                     "MCP server connection failed. This might be due to network issues or UV environment conflicts."
                 ) from e
             raise AgentExecutionError("MCP agent execution failed.") from e
+
+    async def search_documents(
+        self, ctx: RunContext[ClickHouseDependencies], query: str, limit: int = 5
+    ) -> list[SearchResult]:
+        """Search the document collection by meaning and return the most relevant passages.
+
+        Args:
+            query: What to look for, as a natural-language phrase or question.
+            limit: Maximum number of passages to return (1-20).
+        """
+        # allowed_tables=[] blocks every tool call, as in process_tool_call.
+        if self._vector_store is None or ctx.deps.allowed_tables == []:
+            return []
+        results = await self._vector_store.search(query, limit=min(max(limit, 1), _MAX_SEARCH_RESULTS))
+        sources = _sources_var.get()
+        if sources is not None:
+            seen = {(s.doc_id, s.chunk_index) for s in sources}
+            sources.extend(r for r in results if (r.doc_id, r.chunk_index) not in seen)
+        return results
 
     async def process_tool_call(
         self,
