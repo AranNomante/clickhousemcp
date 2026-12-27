@@ -2,8 +2,9 @@ services:
   clickhouse:
     image: clickhouse/clickhouse-server:26.8.42.13
     ports:
-      - "8123:8123"
-      - "9000:9000"
+      # Localhost only: the default user is an admin with no password.
+      - "127.0.0.1:8123:8123"
+      - "127.0.0.1:9000:9000"
     environment:
       CLICKHOUSE_DB: demo
       CLICKHOUSE_USER: default

@@ -13,11 +13,11 @@ from typing import Any
 
 import pytest
 from fake_openai_server import FakeOpenAIServer, output_tool_name, text, tool_call
-from pydantic_ai.mcp import MCPServerStdio
 
 import agent.clickhouse_agent as clickhouse_agent
 from agent.clickhouse_agent import ClickHouseAgent
 from agent.config import ModelAPIConfig, config, summarize_config
+from agent.exceptions import MCPConnectionError
 from agent.history_processor import SUMMARY_PREFIX
 
 FAKE_CLICKHOUSE = Path(__file__).parent / "fixtures" / "fake_clickhouse_server.py"
@@ -25,7 +25,7 @@ MODEL = "openai-chat:gpt-4o-mini"  # plain "openai:" emits a pydantic-ai v2 depr
 Step = Callable[[dict[str, Any]], dict[str, Any]]
 
 
-class _FakeBackedServer(MCPServerStdio):  # type: ignore[misc]
+class _FakeBackedServer(clickhouse_agent._MCPServer):
     def __init__(self, command: str, args: list[str], **kwargs: Any) -> None:
         super().__init__(sys.executable, args=[str(FAKE_CLICKHOUSE)], **kwargs)
 
@@ -58,7 +58,7 @@ def _contents(body: dict[str, Any], role: str) -> list[str]:
 @pytest.fixture
 def openai_agent_env(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     """Point the agent at the fake servers. Restores global config and env afterwards."""
-    monkeypatch.setattr(clickhouse_agent, "MCPServerStdio", _FakeBackedServer)
+    monkeypatch.setattr(clickhouse_agent, "_MCPServer", _FakeBackedServer)
     monkeypatch.setattr(config, "ai_model", config.ai_model)
     monkeypatch.setattr(config, "model_provider", config.model_provider)
     monkeypatch.setattr(config, "model_api", ModelAPIConfig())
@@ -186,3 +186,33 @@ async def test_api_rejection_is_an_execution_error_not_a_connection_error(monkey
 
     assert not isinstance(excinfo.value, MCPConnectionError)
     assert isinstance(excinfo.value.__cause__, ModelHTTPError)
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("openai_agent_env")
+async def test_agent_keeps_its_model_and_key_after_a_server_crash(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Regression: the replacement agent read the global config again, which may since have been set for another agent.
+    steps: list[Step] = [
+        lambda body: tool_call("run_query", {"query": "SELECT 'CRASH_SERVER'"}, "call_1"),
+        lambda body: tool_call(output_tool_name(body), {"analysis": "failed", "confidence": 1}, "call_2"),
+        lambda body: tool_call("run_query", {"query": "SELECT 1"}, "call_3"),  # hits the dead server
+        *_answer_orders_question(),
+        *_answer_orders_question(),
+    ]
+    with FakeOpenAIServer(_router(steps)) as server:
+        monkeypatch.setenv("OPENAI_BASE_URL", server.base_url)
+        agent = ClickHouseAgent()
+        async with agent:
+            await agent.run(query="q")
+            config.set_ai_model("openai-chat:other-model")
+            config.set_model_api_key("openai", "other-key")
+            with pytest.raises(MCPConnectionError):
+                await agent.run(query="q")
+            assert (await agent.run(query="q")).analysis == "There are 25 orders."
+        assert {body["model"] for body in server.requests} == {MODEL.split(":")[1]}
+        assert set(server.auth_headers) == {"Bearer test-key"}
+
+        # Leaving the block starts fresh, so the current config applies again.
+        await agent.run(query="q")
+        assert server.requests[-1]["model"] == "other-model"
+        assert server.auth_headers[-1] == "Bearer other-key"

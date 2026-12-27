@@ -288,13 +288,13 @@ def test_ensure_agent_constructs_without_deprecations() -> None:
     mock_agent = MagicMock()
 
     with (
-        patch("agent.clickhouse_agent.MCPServerStdio", return_value=mock_server) as mock_mcp,
+        patch("agent.clickhouse_agent._MCPServer", return_value=mock_server) as mock_mcp,
         patch("agent.clickhouse_agent.Agent", return_value=mock_agent) as mock_agent_cls,
     ):
         agent = ClickHouseAgent()
         agent._ensure_agent()
 
-        # MCPServerStdio called once, launching mcp-clickhouse via the current interpreter
+        # _MCPServer called once, launching mcp-clickhouse via the current interpreter
         mock_mcp.assert_called_once()
         assert mock_mcp.call_args.args[0] == sys.executable
         assert mock_mcp.call_args.kwargs["args"] == ["-m", "mcp_clickhouse.main"]
@@ -326,7 +326,7 @@ async def test_reset_clears_agent_and_server() -> None:
     mock_agent.__aexit__ = AsyncMock(return_value=None)
 
     with (
-        patch("agent.clickhouse_agent.MCPServerStdio", return_value=mock_server),
+        patch("agent.clickhouse_agent._MCPServer", return_value=mock_server),
         patch("agent.clickhouse_agent.Agent", return_value=mock_agent),
     ):
         agent = ClickHouseAgent()

@@ -22,16 +22,17 @@ This document describes the architecture of the ClickHouse MCP Agent library.
 3. Call `agent.run(query=..., allowed_tables=..., allowed_databases=..., message_history=...)`:
    - If running outside a context manager: wraps the call in `async with agent:` (MCP server starts and stops each time).
    - If running inside `async with ClickHouseAgent() as agent:`: server is already running; call goes directly to `agent.run()`.
-   - For parallel queries use `agent.run_batch(queries, ...)` which creates an asyncio task per query.
+   - For parallel queries use `agent.run_batch(queries, ...)` which creates an asyncio task per query and runs at most 10 at a time.
+   - `agent.run_stream(...)` runs the agent in its own task and passes nodes to the caller through a queue, so a caller can stop early without affecting its own task.
 4. `process_tool_call` intercepts every MCP tool call:
    - `allowed_tables=[]` → blocks all calls immediately.
    - Tool results from `mcp-clickhouse` arrive as JSON strings; they are decoded (`_parse_tool_result`) before filtering. If a listing cannot be decoded while an allow-list is active, an empty result is returned (fail closed).
    - `allowed_databases` set → `list_databases` returns only allowed databases; any `list_tables` call for an unlisted database returns empty.
-   - `list_tables` with `allowed_tables` patterns → fans out one call per pattern via `list_tables_multi`, deduplicates results.
-   - Any tool with a `query` argument → SQL is appended to the per-call `_sql_used_var` contextvar list (isolated per asyncio task).
+   - `list_tables` with `allowed_tables` patterns → fans out per pattern via `list_tables_multi`, deduplicates results. A pattern that matches more than 50 tables returns every table by name only. If every pattern fails, the error is raised to the model.
+   - Any tool with a `query` argument → SQL is appended to the per-call `_sql_used_var` contextvar list (isolated per asyncio task), and at most 10 such calls run at once per agent, matching `mcp-clickhouse`'s worker pool.
 5. The agent invokes MCP tools to inspect schema and execute SQL; results flow into a `ClickHouseOutput`.
 6. A `RunResult` is returned with `analysis`, `confidence`, `sql_used`, `usage`, and updated `messages/new_messages/last_message`.
-7. If the latest response's token usage exceeds `summarize_config.token_limit`, `history_processor` replaces the history with a single user message holding a summary from the summarizer model (using its own provider key).
+7. If the latest response's token usage exceeds `summarize_config.token_limit`, `history_processor` replaces the history with a single user message holding a summary from the summarizer model (using its own provider key). If the summarizer fails, the full history is used.
 
 ## Patterns & Conventions
 
@@ -43,7 +44,9 @@ This document describes the architecture of the ClickHouse MCP Agent library.
 - **Persistent server**: `async with ClickHouseAgent()` keeps the MCP subprocess alive across multiple `run()` / `run_batch()` calls; the one-shot pattern starts/stops per call.
 - **RAG**: `ClickHouseAgent(vector_store=...)` adds a `search_documents` tool and `RAG_INSTRUCTIONS`. The model decides when to retrieve; retrieved chunks are collected in `RunResult.sources` through a contextvar, like `sql_used`. The model has no tool that writes documents.
 - **Vector table**: the table comment records the embedding model and vector size, and every store checks it before use. Replacing a document inserts the new version first, then deletes older ones, so failures and concurrent writers never lose it.
-- **Result cache**: `ClickHouseAgent(enable_cache=True)` caches stateless query results in an instance dict keyed by `(query, frozenset(tables), frozenset(databases))`.
+- **Result cache**: `ClickHouseAgent(enable_cache=True)` caches stateless query results in an instance dict keyed by `(query, frozenset(tables), frozenset(databases))`. Entries expire after 5 minutes and the oldest is dropped above 256. Answers from runs with a failed tool call are not cached.
+- **Crash recovery**: a run that hits a dead MCP server raises `MCPConnectionError` and discards the shared agent (`_discard`), so the next run builds a new one with the same model.
+- **Cancellation**: shutdown of the agent and its MCP subprocess runs in its own task (`_uninterrupted`), so a cancelled caller cannot interrupt it.
 - **Lifecycle reset**: `agent.reset()` tears down the agent and server state; next `run()` re-initializes lazily.
 - **Typed errors**: All library errors inherit from `ClickHouseMCPError` — callers can catch at the base or at specific subtypes.
 - **Type Safety**: Dataclasses, `py.typed`, and mypy across all public interfaces.

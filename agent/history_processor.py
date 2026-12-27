@@ -19,6 +19,7 @@ async def history_processor(
 ) -> list[ModelMessage]:
     """Summarize ``messages`` when ``total_tokens`` exceeds ``summarize_config.token_limit``.
 
+    If the summarizer fails, the full history is returned, so its outage doesn't fail the main query.
     ``selected_provider`` is the main agent's provider. It is kept for backward
     compatibility; the summarizer now uses its own provider and API key.
     """
@@ -26,6 +27,7 @@ async def history_processor(
         return []
 
     from .config import apply_api_key, summarize_config
+    from .exceptions import HistoryProcessorError
 
     if not summarize_config.ai_model or not summarize_config.token_limit:
         logger.info("Skipping history processing: summarizer model or token limit not configured.")
@@ -42,7 +44,11 @@ async def history_processor(
         )
         return messages
 
-    return await summarize_old_messages(messages)
+    try:
+        return await summarize_old_messages(messages)
+    except HistoryProcessorError as e:
+        logger.warning("%s Continuing with the full history: %s", e, e.__cause__)
+        return messages
 
 
 async def summarize_old_messages(messages: list[ModelMessage]) -> list[ModelMessage]:
